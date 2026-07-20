@@ -1,5 +1,6 @@
 import re
 import logging
+from pathlib import Path
 from typing import List, Optional
 from langchain_core.documents import Document
 import tiktoken
@@ -40,12 +41,15 @@ class LegislativeChunker:
             re.IGNORECASE
         )
 
-        # Expresión regular para identificar disposiciones propias de la LOMLOE (ej. Disposición adicional primera., etc.)
+        # Expresión regular para identificar disposiciones propias de una norma (ej.
+        # "Disposición adicional primera." o, en mayúsculas y sin punto de cierre,
+        # "DISPOSICIÓN ADICIONAL ÚNICA" seguida de un salto de línea, como en el
+        # Decreto 32/2019 de convivencia).
         self.disposition_pattern = re.compile(
             r"(?:\n|^)((?:Disposición\s+(?:adicional|transitoria|derogatoria|final)\s+"
             r"(?:primera|segunda|tercera|cuarta|quinta|sexta|séptima|octava|novena|décima|"
             r"undécima|duodécima|decimotercera|decimocuarta|decimoquinta|decimosexta|decimoséptima|decimoctava|"
-            r"decimonovena|vigésima|única))(?:\s+bis)?)\.\s+",
+            r"decimonovena|vigésima|única))(?:\s+bis)?)\.?\s+",
             re.IGNORECASE
         )
 
@@ -57,6 +61,43 @@ class LegislativeChunker:
         # Patrón para dividir por artículos internos dentro de un apartado largo
         self.inner_article_pattern = re.compile(
             r"(?=(?:^|\n)\s*[«\"']?(?:Artículo\s+\d+(?:\s+bis|\s+ter|\s+quater)?\.))",
+            re.IGNORECASE
+        )
+
+        # --- Patrones para leyes de articulado propio (no modificadoras, p. ej. Ley 2/2010,
+        #     Decreto 32/2019) ---
+        # Cabecera de un artículo numerado directo. Tolera las variantes de separador
+        # observadas en distintos PDFs normativos: "Artículo 9.  Normas..." (punto+espacio,
+        # Ley 2/2010), "Artículo 1.- Objeto..." (punto+guion pegado al texto) y
+        # "Artículo 16 .- Actuaciones..." (espacio espurio antes del punto, artefacto de
+        # extracción de texto justificado), como en el Decreto 32/2019.
+        # El "(?!\d)" tras el punto evita falsos positivos con referencias internas
+        # tipo "...establecidas en el artículo 37.1 de este decreto" que, por el
+        # ajuste de línea del PDF, empiezan una línea física y serían indistinguibles
+        # de una cabecera real si no se excluye el punto decimal de un apartado.
+        self.generic_article_pattern = re.compile(
+            r"(?:\n|^)(Artículo\s+\d+(?:\s+bis|\s+ter)?)\s*\.(?!\d)\s*-?\s*",
+            re.IGNORECASE
+        )
+        # Cabeceras de Título/Capítulo, para enriquecer la sección de cada artículo.
+        # Admite tanto numeración romana ("TÍTULO I") como "TÍTULO PRELIMINAR".
+        self.section_header_pattern = re.compile(
+            r"(?:\n|^)(T[ÍI]TULO\s+(?:[IVXLCDM]+|PRELIMINAR).*|CAP[ÍI]TULO\s+[IVXLCDM]+.*)",
+            re.IGNORECASE
+        )
+        # Frontera entre Preámbulo y articulado en una ley genérica: el primer Título
+        # (incluido "TÍTULO PRELIMINAR") o, en su defecto, el propio "Artículo 1."
+        # con cualquiera de los separadores anteriores.
+        self.generic_preamble_end_pattern = re.compile(
+            r"(?:\n|^)(?:T[ÍI]TULO\s+(?:[IVXLCDM]+|PRELIMINAR)|Artículo\s+1\s*\.(?!\d)\s*-?\s*)",
+            re.IGNORECASE
+        )
+
+        # Extrae una etiqueta legible de la norma (ej. "Ley 2/2010", "Ley Orgánica 3/2020")
+        # a partir del encabezado del documento, para poblar 'origen' sin hardcodear
+        # el nombre de una ley concreta (necesario para soportar multi-documento).
+        self.law_title_pattern = re.compile(
+            r"((?:Ley\s+Org[áa]nica|Ley|Decreto(?:\s+Legislativo)?)\s+\d+/\d{4})",
             re.IGNORECASE
         )
 
@@ -75,6 +116,25 @@ class LegislativeChunker:
         if matches:
             return int(matches[-1].group(1))
         return 1
+
+    def _detect_origen(self, full_text: str, source_name: str) -> str:
+        """
+        Extrae una etiqueta legible de la norma (p. ej. 'Ley 2/2010') a partir
+        del encabezado del documento. Si no se detecta, usa el nombre del PDF
+        (sin extensión) como origen de respaldo.
+
+        Args:
+            full_text: Texto completo del documento (con marcadores de página).
+            source_name: Nombre del archivo PDF de origen.
+
+        Returns:
+            Etiqueta de origen a usar en los metadatos de todos los chunks del documento.
+        """
+        header = full_text[:1000]
+        match = self.law_title_pattern.search(header)
+        if match:
+            return match.group(1).strip()
+        return Path(source_name).stem
 
     def _clean_text(self, text: str) -> str:
         """Limpia los marcadores de página y normaliza los espacios y saltos de línea innecesarios."""
@@ -202,16 +262,46 @@ class LegislativeChunker:
             full_text_parts.append(f"\n===PAGE_BREAK:{page_num}===\n{doc.page_content}")
 
         full_text = "".join(full_text_parts)
-        source_name = documents[0].metadata.get("source") if documents else "LOMLOE"
+        source_name = documents[0].metadata.get("source") if documents else "documento_desconocido"
+        origen = self._detect_origen(full_text, source_name)
 
-        # 2. Identificar límites de los tres bloques principales
+        # 2. Detectar el TIPO de norma para elegir la estrategia de segmentación:
+        #    - Ley modificadora (patrón LOMLOE): "Artículo único. Modificación..."
+        #      que reforma artículos de OTRA ley (la LOE) mediante apartados numéricos.
+        #    - Ley/decreto de articulado propio (patrón genérico): artículos numerados
+        #      directos ("Artículo 1.", "Artículo 2.", ...), como un decreto autonómico
+        #      de convivencia o una ley de autoridad del profesorado.
         art_unico_match = re.search(r"Artículo\s+único\.\s+Modificación", full_text, re.IGNORECASE)
+        es_modificadora = art_unico_match is not None
+
+        logger.info(
+            f"Documento '{source_name}' detectado como "
+            f"{'modificadora (patrón LOMLOE)' if es_modificadora else 'articulado propio (patrón genérico)'}. "
+            f"Origen asignado: '{origen}'."
+        )
+
+        if es_modificadora:
+            chunks = self._split_modificadora(full_text, art_unico_match.start(), source_name, origen)
+        else:
+            chunks = self._process_generic_law(full_text, source_name, origen)
+
+        # 3. Etiquetar TODOS los chunks del documento con su fuente (nombre del PDF).
+        #    Requisito vital para multi-documento: sin esto, el generador no puede
+        #    distinguir el "Artículo 12" de una norma del "Artículo 12" de otra.
+        for chunk in chunks:
+            chunk.metadata["fuente"] = source_name
+
+        logger.info(f"Segmentación finalizada. Se generaron {len(chunks)} chunks estructurados.")
+        self._log_chunk_stats(chunks)
+        return chunks
+
+    def _split_modificadora(self, full_text: str, art_unico_idx: int,
+                             source_name: str, origen: str) -> List[Document]:
+        """Segmenta una ley modificadora (patrón LOMLOE) en Preámbulo, Artículo
+        Único (apartados de modificación) y Disposiciones propias."""
         disp_start_match = re.search(r"Disposición\s+adicional\s+primera\.", full_text, re.IGNORECASE)
 
         chunks: List[Document] = []
-
-        # Determinar índices de división
-        art_unico_idx = art_unico_match.start() if art_unico_match else len(full_text)
         disp_start_idx = disp_start_match.start() if disp_start_match else len(full_text)
 
         logger.info(f"Límites detectados - Artículo Único: {art_unico_idx}, Disposiciones Propias: {disp_start_idx}")
@@ -220,26 +310,24 @@ class LegislativeChunker:
         preamble_text = full_text[:art_unico_idx]
         if preamble_text.strip():
             logger.info("Procesando bloque: Preámbulo")
-            chunks.extend(self._process_preamble(preamble_text, full_text, source_name))
+            chunks.extend(self._process_preamble(preamble_text, full_text, source_name, origen))
 
         # --- BLOQUE 2: MODIFICACIONES (ARTÍCULO ÚNICO) ---
         if art_unico_idx < disp_start_idx:
             logger.info("Procesando bloque: Artículo Único (Modificaciones LOE)")
             modifications_text = full_text[art_unico_idx:disp_start_idx]
             chunks.extend(self._process_modifications(
-                modifications_text, full_text, art_unico_idx, source_name
+                modifications_text, full_text, art_unico_idx, source_name, origen
             ))
 
         # --- BLOQUE 3: DISPOSICIONES PROPIAS ---
         if disp_start_idx < len(full_text):
-            logger.info("Procesando bloque: Disposiciones Propias de la LOMLOE")
+            logger.info("Procesando bloque: Disposiciones Propias")
             dispositions_text = full_text[disp_start_idx:]
             chunks.extend(self._process_dispositions(
-                dispositions_text, full_text, disp_start_idx, source_name
+                dispositions_text, full_text, disp_start_idx, source_name, origen
             ))
 
-        logger.info(f"Segmentación finalizada. Se generaron {len(chunks)} chunks estructurados.")
-        self._log_chunk_stats(chunks)
         return chunks
 
     # ------------------------------------------------------------------ #
@@ -247,7 +335,7 @@ class LegislativeChunker:
     # ------------------------------------------------------------------ #
 
     def _process_preamble(self, preamble_text: str, full_text: str,
-                           source_name: str) -> List[Document]:
+                           source_name: str, origen: str) -> List[Document]:
         """Procesa el bloque de Preámbulo dividiéndolo por párrafos con respeto al umbral de tokens."""
         clean_text = self._clean_text(preamble_text)
         if not clean_text:
@@ -255,7 +343,7 @@ class LegislativeChunker:
 
         base_metadata = {
             "source": source_name,
-            "origen": "LOMLOE",
+            "origen": origen,
             "tipo": "preambulo",
             "section": "Preámbulo",
             "article": "Preámbulo",
@@ -267,7 +355,7 @@ class LegislativeChunker:
         return self._split_by_tokens(clean_text, base_metadata)
 
     def _process_modifications(self, modifications_text: str, full_text: str,
-                                 base_offset: int, source_name: str) -> List[Document]:
+                                 base_offset: int, source_name: str, origen: str) -> List[Document]:
         """Procesa los apartados de modificación del Artículo Único."""
         chunks: List[Document] = []
 
@@ -280,7 +368,7 @@ class LegislativeChunker:
             end_page = self._get_page_for_index(full_text, base_offset + len(modifications_text))
             meta = {
                 "source": source_name,
-                "origen": "LOMLOE",
+                "origen": origen,
                 "tipo": "normativo",
                 "section": "Modificaciones LOE",
                 "article": "Artículo único",
@@ -301,7 +389,7 @@ class LegislativeChunker:
             end_page = self._get_page_for_index(full_text, base_offset + first_match_start)
             meta = {
                 "source": source_name,
-                "origen": "LOMLOE",
+                "origen": origen,
                 "tipo": "normativo",
                 "section": "Modificaciones LOE",
                 "article": "Artículo único (Introducción)",
@@ -337,7 +425,7 @@ class LegislativeChunker:
 
             base_meta = {
                 "source": source_name,
-                "origen": "LOMLOE",
+                "origen": origen,
                 "tipo": "normativo",
                 "section": "Modificaciones LOE",
                 "apartado": apartado_name,
@@ -358,8 +446,8 @@ class LegislativeChunker:
         return chunks
 
     def _process_dispositions(self, dispositions_text: str, full_text: str,
-                                base_offset: int, source_name: str) -> List[Document]:
-        """Procesa las disposiciones propias de la LOMLOE."""
+                                base_offset: int, source_name: str, origen: str) -> List[Document]:
+        """Procesa las disposiciones propias de la norma modificadora."""
         chunks: List[Document] = []
 
         # Buscar el inicio de cada disposición
@@ -371,9 +459,9 @@ class LegislativeChunker:
             end_page = self._get_page_for_index(full_text, base_offset + len(dispositions_text))
             meta = {
                 "source": source_name,
-                "origen": "LOMLOE",
+                "origen": origen,
                 "tipo": "disposicion",
-                "section": "Disposiciones LOMLOE",
+                "section": "Disposiciones",
                 "article": "Disposiciones generales",
                 "articulo": "Disposiciones generales",
                 "start_page": start_page,
@@ -403,9 +491,9 @@ class LegislativeChunker:
 
             base_meta = {
                 "source": source_name,
-                "origen": "LOMLOE",
+                "origen": origen,
                 "tipo": "disposicion",
-                "section": "Disposiciones LOMLOE",
+                "section": "Disposiciones",
                 "article": disp_name,
                 "articulo": disp_name,
                 "start_page": start_page,
@@ -419,6 +507,130 @@ class LegislativeChunker:
                 context_prefix = f"[Contexto: {disp_name}]"
                 sub_chunks = self._split_by_tokens(clean_content, base_meta, context_prefix)
                 chunks.extend(sub_chunks)
+
+        return chunks
+
+    # ------------------------------------------------------------------ #
+    # Procesador de leyes/decretos de articulado propio (patrón genérico)
+    # ------------------------------------------------------------------ #
+
+    def _section_header_at(self, section_matches: List[re.Match], idx: int) -> str:
+        """Devuelve el Título/Capítulo vigente en la posición `idx`, a partir de
+        las cabeceras de sección detectadas previamente en el bloque de articulado."""
+        current = "Articulado"
+        for match in section_matches:
+            if match.start() > idx:
+                break
+            current = re.sub(r"\s+", " ", match.group(1)).strip()
+        return current
+
+    def _process_generic_law(self, full_text: str, source_name: str, origen: str) -> List[Document]:
+        """
+        Procesa leyes/decretos de articulado propio (no modificadores de otra
+        norma), como un decreto autonómico de convivencia o una ley de
+        autoridad del profesorado: "Artículo 1.", "Artículo 2.", ... agrupados
+        bajo Títulos/Capítulos, seguidos de Disposiciones.
+
+        A diferencia de las leyes modificadoras (LOMLOE), aquí cada artículo
+        es contenido normativo propio y directo, no un apartado que reforma
+        el artículo de otra ley.
+        """
+        chunks: List[Document] = []
+
+        # 1. Frontera Preámbulo → articulado (primer Título o, en su defecto, "Artículo 1.")
+        preamble_match = self.generic_preamble_end_pattern.search(full_text)
+        body_start_idx = preamble_match.start() if preamble_match else 0
+
+        preamble_text = full_text[:body_start_idx]
+        clean_preamble = self._clean_text(preamble_text)
+        if clean_preamble:
+            meta = {
+                "source": source_name,
+                "origen": origen,
+                "tipo": "preambulo",
+                "section": "Preámbulo",
+                "article": "Preámbulo",
+                "articulo": "Preámbulo",
+                "start_page": self._get_page_for_index(full_text, 0),
+                "end_page": self._get_page_for_index(full_text, body_start_idx),
+            }
+            chunks.extend(self._split_by_tokens(clean_preamble, meta))
+
+        body_text = full_text[body_start_idx:]
+        section_matches = list(self.section_header_pattern.finditer(body_text))
+
+        # 2. Fronteras combinadas: cada artículo y cada disposición delimitan un chunk
+        article_matches = [("articulo", m) for m in self.generic_article_pattern.finditer(body_text)]
+        disposition_matches = [("disposicion", m) for m in self.disposition_pattern.finditer(body_text)]
+        boundaries = sorted(article_matches + disposition_matches, key=lambda item: item[1].start())
+
+        if not boundaries:
+            logger.warning(
+                f"No se detectaron artículos ni disposiciones en '{source_name}'; "
+                "se indexa el cuerpo completo como bloque normativo único."
+            )
+            clean_body = self._clean_text(body_text)
+            if clean_body:
+                meta = {
+                    "source": source_name,
+                    "origen": origen,
+                    "tipo": "normativo",
+                    "section": "Articulado",
+                    "article": "Articulado completo",
+                    "articulo": "Articulado completo",
+                    "start_page": self._get_page_for_index(full_text, body_start_idx),
+                    "end_page": self._get_page_for_index(full_text, len(full_text)),
+                }
+                chunks.extend(self._split_by_tokens(clean_body, meta))
+            return chunks
+
+        for i, (kind, match) in enumerate(boundaries):
+            start_idx = match.start()
+            end_idx = boundaries[i + 1][1].start() if i + 1 < len(boundaries) else len(body_text)
+            segment_text = body_text[start_idx:end_idx]
+
+            abs_start = body_start_idx + start_idx
+            abs_end = body_start_idx + end_idx
+            start_page = self._get_page_for_index(full_text, abs_start)
+            end_page = self._get_page_for_index(full_text, abs_end)
+
+            clean_content = self._clean_text(segment_text)
+            if not clean_content:
+                continue
+
+            label = match.group(1).strip()
+            if kind == "articulo":
+                base_meta = {
+                    "source": source_name,
+                    "origen": origen,
+                    "tipo": "normativo",
+                    "section": self._section_header_at(section_matches, start_idx),
+                    "article": label,
+                    "articulo": label,
+                    "start_page": start_page,
+                    "end_page": end_page,
+                }
+            else:
+                # Normaliza mayúsculas (algunas normas, p. ej. el Decreto 32/2019,
+                # escriben la cabecera de la disposición íntegramente en mayúsculas)
+                # para que las citas del generador sean consistentes entre documentos.
+                label = label[0].upper() + label[1:].lower()
+                base_meta = {
+                    "source": source_name,
+                    "origen": origen,
+                    "tipo": "disposicion",
+                    "section": "Disposiciones",
+                    "article": label,
+                    "articulo": label,
+                    "start_page": start_page,
+                    "end_page": end_page,
+                }
+
+            if self._count_tokens(clean_content) <= self.max_chunk_tokens:
+                chunks.append(Document(page_content=clean_content, metadata=base_meta))
+            else:
+                context_prefix = f"[Contexto: {label}]"
+                chunks.extend(self._split_by_tokens(clean_content, base_meta, context_prefix))
 
         return chunks
 

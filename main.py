@@ -13,8 +13,16 @@ Toda la lógica de negocio está delegada en módulos especializados:
 - memory.py    → Memoria conversacional resumida.
 """
 import sys
+import os
 import logging
 from pathlib import Path
+
+# Forzar codificación UTF-8 en Windows para evitar UnicodeEncodeError con
+# caracteres especiales (emoji, box-drawing, etc.) en consolas cp1252
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # Añadir src al path de ejecución para que pueda importar módulos locales
 sys.path.append(str(Path(__file__).resolve().parent / "src"))

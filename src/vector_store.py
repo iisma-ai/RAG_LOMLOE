@@ -177,21 +177,25 @@ class VectorStoreManager:
             ids = data.get("ids", [])
             metadatas = data.get("metadatas", [])
 
-            # Agrupar por sección para ver qué tenemos guardado
+            # Agrupar por sección/fuente para ver qué tenemos guardado
             secciones = {}
             tipos = {}
+            fuentes = {}
             for meta in metadatas:
                 if meta:
                     sec = meta.get("section", "Desconocida")
                     secciones[sec] = secciones.get(sec, 0) + 1
                     tipo = meta.get("tipo", "desconocido")
                     tipos[tipo] = tipos.get(tipo, 0) + 1
+                    fuente = meta.get("fuente", "desconocida")
+                    fuentes[fuente] = fuentes.get(fuente, 0) + 1
 
             return {
                 "total_documents": len(ids),
                 "sections_distribution": secciones,
-                "type_distribution": tipos
+                "type_distribution": tipos,
+                "source_distribution": fuentes
             }
         except Exception as e:
             logger.error(f"Error al obtener estadísticas de la colección: {e}")
-            return {"total_documents": 0, "sections_distribution": {}, "type_distribution": {}}
+            return {"total_documents": 0, "sections_distribution": {}, "type_distribution": {}, "source_distribution": {}}

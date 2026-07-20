@@ -10,7 +10,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Rutas de datos
 DATA_DIR = BASE_DIR / "data"
-PDF_PATH = DATA_DIR / "BOE-A-2020-17264.pdf"
+# Carpeta donde se colocan todos los PDFs normativos a ingerir (LOMLOE, decretos
+# autonómicos, etc.). El pipeline de ingesta procesa TODOS los .pdf que encuentre.
+PDF_SOURCE_DIR = DATA_DIR
 CHROMA_DB_DIR = DATA_DIR / "chroma_db"
 
 # Configuración de Azure OpenAI

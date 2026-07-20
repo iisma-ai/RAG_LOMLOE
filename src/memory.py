@@ -5,7 +5,7 @@ Implementa ConversationSummaryBufferMemory de LangChain con un prompt
 de resumen en español especializado en retener referencias normativas.
 """
 import logging
-from langchain_community.chat_message_histories import ChatMessageHistory
+
 from langchain_classic.memory import ConversationSummaryMemory
 from langchain_openai import AzureChatOpenAI
 from langchain_core.prompts import PromptTemplate
